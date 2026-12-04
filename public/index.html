@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>Kusina Moderna Elevated Lutong Bahay</title>
-  <meta name="description" content="Web-Based Food Order Recording System for Kusina Moderna Elevated Lutong Bahay.">
-  <meta property="og:title" content="Kusina Moderna Elevated Lutong Bahay">
-  <meta property="og:description" content="Web-Based Food Order Recording System for Kusina Moderna Elevated Lutong Bahay.">
+  <title>Kusina Moderna — Elevated Lutong Bahay</title>
+  <meta name="description" content="Web-Based Food Order Recording System for Kusina Moderna — Elevated Lutong Bahay.">
+  <meta property="og:title" content="Kusina Moderna — Elevated Lutong Bahay">
+  <meta property="og:description" content="Web-Based Food Order Recording System for Kusina Moderna — Elevated Lutong Bahay.">
   <meta property="og:type" content="website">
   <link rel="stylesheet" href="./style.css">
   <!-- Chart.js v4 CDN for Admin Analytics -->
@@ -24,9 +24,9 @@
   <!-- Toast Notification Container -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <!-- 
-       PUBLIC WEBSITE VIEW (default Landing  no login req)
-        -->
+  <!-- ========================================================================
+       PUBLIC WEBSITE VIEW (Default Landing — No Login Required)
+       ====================================================================== -->
   <div id="publicView" class="app-view">
     <header class="top-nav">
       <div class="nav-inner">
@@ -53,10 +53,10 @@
       <!-- Minimal Hero Section -->
       <section id="hero" class="hero">
         <div class="container hero-inner">
-          <p class="eyebrow">Elevated Lutong Bahay Home Cooked Classics with a Twist na PangMasa</p>
+          <p class="eyebrow">Elevated Lutong Bahay · Home-Cooked Classics with a Twist</p>
           <h1 class="hero-title">Heritage Filipino flavors, crafted for today’s table.</h1>
           <p class="hero-subtitle">
-            Slow simmered home cooked classics using BOTAL's RECIPE refined with modern technique. Place dine in or take out orders seamlessly and follow every step from our kitchen to your table.
+            Slow-simmered home-cooked classics refined with modern technique. Place dine-in or take-out orders seamlessly and follow every step from our kitchen to your table.
           </p>
           <div class="hero-cta-row">
             <a href="#menuSection" class="btn btn-primary btn-lg">Explore the Menu</a>
@@ -114,6 +114,12 @@
                 </div>
 
                 <div class="form-group">
+                  <label for="custEmailInput" class="form-label">Email for Receipt (Optional)</label>
+                  <input type="email" id="custEmailInput" class="input" placeholder="e.g., maria@email.com" maxlength="160" autocomplete="email">
+                  <p class="form-helper-note">We'll email your order receipt and alert you when it's ready.</p>
+                </div>
+
+                <div class="form-group">
                   <span class="form-label">Order Type</span>
                   <div class="segmented-control" role="radiogroup" aria-label="Order Type">
                     <button type="button" class="seg-btn active" data-action="public-order-type" data-value="Dine-In">Dine-In</button>
@@ -124,6 +130,17 @@
                 <div class="form-group" id="publicTableGroup">
                   <label for="custTableInput" class="form-label">Table Number (Optional)</label>
                   <input type="text" id="custTableInput" class="input" placeholder="e.g., Table 4" maxlength="20">
+                </div>
+
+                <div class="form-group">
+                  <span class="form-label">Payment Method</span>
+                  <div class="segmented-control payment-segmented" role="radiogroup" aria-label="Payment Method">
+                    <button type="button" class="seg-btn active" data-action="public-payment-method" data-value="Cash">Cash at Counter</button>
+                    <button type="button" class="seg-btn" data-action="public-payment-method" data-value="HitPay">Digital (HitPay)</button>
+                  </div>
+                  <p id="hitpaySandboxNote" class="sandbox-note hidden">
+                    Pay securely via HitPay Sandbox Checkout (automatic exact cart total — Test Mode, no real charges).
+                  </p>
                 </div>
 
                 <div class="cart-total-row">
@@ -186,9 +203,9 @@
     </div>
   </div>
 
-  <!-- 
+  <!-- ========================================================================
        STAFF / ADMIN PORTAL VIEW (Role-Based Access)
-        -->
+       ====================================================================== -->
   <div id="portalView" class="app-view hidden">
     <header class="top-nav portal-nav">
       <div class="nav-inner portal-nav-inner">
@@ -742,7 +759,7 @@
        MODALS (Dish Detail, Order Confirmation, Login, Dish CRUD, Edit Account, Receipt, Confirm)
        ====================================================================== -->
 
-  <!-- Dish Detail Preview Modal -->
+  <!-- 1. Dish Detail Preview Modal -->
   <div id="dishDetailModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dishModalTitle">
     <div class="modal-card modal-dish">
       <button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="Close dish preview">&times;</button>
@@ -764,7 +781,7 @@
     </div>
   </div>
 
-  <!-- Order Placed Confirmation Modal -->
+  <!-- 2. Order Placed Confirmation Modal -->
   <div id="orderConfirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="orderConfirmTitle">
     <div class="modal-card modal-sm">
       <button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="Close confirmation">&times;</button>
@@ -774,6 +791,13 @@
       <div class="order-id-box">
         <span class="muted-label">Order Reference ID</span>
         <strong id="confirmOrderIdText" class="order-id-code tabular">ORD-1016</strong>
+        <div class="confirm-meta-stack">
+          <span id="confirmPaymentPill" class="status-pill pill-neutral">Cash at Counter</span>
+          <p id="confirmHitpayRefWrap" class="confirm-ref-line hidden">
+            HitPay Request ID: <code id="confirmHitpayRefText"></code>
+          </p>
+          <p id="confirmEmailStatusNote" class="confirm-email-note hidden"></p>
+        </div>
       </div>
       <div class="modal-actions-stack">
         <button type="button" id="confirmTrackNowBtn" class="btn btn-primary btn-block">Track This Order</button>
@@ -782,7 +806,7 @@
     </div>
   </div>
 
-  <!-- Unified Staff / Admin Login Modal -->
+  <!-- 3. Unified Staff / Admin Login Modal -->
   <div id="loginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
     <div class="modal-card modal-sm">
       <button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="Close login">&times;</button>
@@ -804,7 +828,7 @@
     </div>
   </div>
 
-  <!-- Admin Add / Edit Menu Dish Modal -->
+  <!-- 4. Admin Add / Edit Menu Dish Modal -->
   <div id="dishFormModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dishFormModalTitle">
     <div class="modal-card">
       <button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="Close dish form">&times;</button>
@@ -880,7 +904,7 @@
     </div>
   </div>
 
-  <!-- Admin Edit Account Modal -->
+  <!-- 5. Admin Edit Account Modal -->
   <div id="editAccountModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editAccountTitle">
     <div class="modal-card modal-sm">
       <button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="Close edit account">&times;</button>
@@ -910,7 +934,7 @@
     </div>
   </div>
 
-  <!-- Printable Receipt Modal -->
+  <!-- 6. Printable Receipt Modal -->
   <div id="receiptModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="receiptModalTitle">
     <div class="modal-card modal-receipt">
       <button type="button" class="icon-btn modal-close no-print" data-action="close-modal" aria-label="Close receipt">&times;</button>
@@ -933,7 +957,7 @@
     </div>
   </div>
 
-  <!-- Generic Confirmation Modal (Delete Order / Dish / Account) -->
+  <!-- 7. Generic Confirmation Modal (Delete Order / Dish / Account) -->
   <div id="confirmActionModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmActionTitle">
     <div class="modal-card modal-sm">
       <button type="button" class="icon-btn modal-close" data-action="close-modal" aria-label="Close confirmation">&times;</button>

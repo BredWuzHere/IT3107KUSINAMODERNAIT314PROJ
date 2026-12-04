@@ -1,13 +1,14 @@
 /**
- * Kusina Moderna Frontend Application Logic (Vanilla ES6+ JavaScript)
+ * Kusina Moderna — Frontend Application Logic (Vanilla ES6+ JavaScript)
+ * IT 314 Web Systems & Technologies — BSIT 3107, Group 11 (Business Analytics Track)
  */
 
 (() => {
   'use strict';
 
-  /* 
+  /* ==========================================================================
    * 1. APPLICATION STATE
-   *  */
+   * ======================================================================== */
 
   const RECENT_ORDERS_KEY = 'km_recent_orders';
   const PAGE_VIEW_FLAG = 'km_session_pageview_logged';
@@ -29,6 +30,7 @@
     publicCategory: 'All',
     publicSearch: '',
     publicOrderType: 'Dine-In',
+    publicPaymentMethod: 'Cash', // 'Cash' | 'HitPay'
     publicCart: [],             // [{ id, name, price, qty }]
     menuStartTime: Date.now(),
     lastPlacedOrderId: null,
@@ -61,7 +63,7 @@
     // Pending confirmation modal handler
     pendingConfirmAction: null,
 
-    // Draft dish photo upload state (uploaded ONLY on Save Dish to prevent orphan files cuh)
+    // Draft dish photo upload state (uploaded ONLY on Save Dish to prevent orphan files)
     dishPhotoDraft: {
       dataUrl: null,
       filename: '',
@@ -70,9 +72,9 @@
     }
   };
 
-  /* 
-   * FORMATTING, ESCAPING & LOCAL TIMEZONE HELPERS
-   *  */
+  /* ==========================================================================
+   * 2. FORMATTING, ESCAPING & LOCAL TIMEZONE HELPERS
+   * ======================================================================== */
 
   function escapeHTML(value) {
     return String(value ?? '')
@@ -164,6 +166,124 @@
     return 'pill-neutral';
   }
 
+  function isValidOptionalEmail(raw) {
+    const clean = String(raw || '').trim();
+    if (!clean) return true;
+    return clean.length <= 160 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
+  }
+
+  function isSafeHitPayUrl(urlStr) {
+    if (typeof urlStr !== 'string' || !urlStr.trim()) return false;
+    try {
+      const parsed = new URL(urlStr);
+      if (parsed.protocol !== 'https:') return false;
+      const host = parsed.hostname.toLowerCase();
+      return host === 'hit-pay.com' || host.endsWith('.hit-pay.com');
+    } catch {
+      return false;
+    }
+  }
+
+  function getPaymentBadgeInfo(order) {
+    const method = order?.paymentMethod === 'HitPay' ? 'HitPay' : 'Cash';
+    const payStatus = order?.paymentStatus || (method === 'HitPay' ? 'Pending Payment' : 'Unpaid');
+
+    if (method === 'HitPay') {
+      if (payStatus === 'Paid') {
+        return {
+          queueLabel: 'HitPay · Paid',
+          trackLabel: 'Paid · HitPay',
+          modalLabel: 'Paid via HitPay (Sandbox)',
+          receiptLabel: 'HitPay Sandbox (Paid)',
+          pillClass: 'pill-success'
+        };
+      }
+      if (payStatus === 'Failed') {
+        return {
+          queueLabel: 'HitPay · Failed',
+          trackLabel: 'HitPay · Failed',
+          modalLabel: 'HitPay Payment Failed',
+          receiptLabel: 'HitPay Sandbox (Failed)',
+          pillClass: 'pill-danger'
+        };
+      }
+      return {
+        queueLabel: 'HitPay · Pending',
+        trackLabel: 'HitPay · Pending Payment',
+        modalLabel: 'HitPay Pending Payment',
+        receiptLabel: 'HitPay Sandbox (Pending Payment)',
+        pillClass: 'pill-warning'
+      };
+    }
+
+    return {
+      queueLabel: 'Cash',
+      trackLabel: 'Cash at Counter',
+      modalLabel: 'Cash at Counter',
+      receiptLabel: 'Cash at Counter',
+      pillClass: 'pill-neutral'
+    };
+  }
+
+  function updatePublicPaymentUI() {
+    const isHitPay = state.publicPaymentMethod === 'HitPay';
+    document.querySelectorAll('[data-action="public-payment-method"]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.value === state.publicPaymentMethod);
+    });
+    const note = document.getElementById('hitpaySandboxNote');
+    if (note) {
+      note.classList.toggle('hidden', !isHitPay);
+    }
+    const placeBtn = document.getElementById('placeOrderBtn');
+    if (placeBtn && !placeBtn.dataset.busy) {
+      placeBtn.textContent = isHitPay ? 'Pay with HitPay (Sandbox)' : 'Place Order';
+    }
+  }
+
+  function populateOrderConfirmModal(order, emailStatus) {
+    const idEl = document.getElementById('confirmOrderIdText');
+    const pillEl = document.getElementById('confirmPaymentPill');
+    const refWrap = document.getElementById('confirmHitpayRefWrap');
+    const refText = document.getElementById('confirmHitpayRefText');
+    const emailNote = document.getElementById('confirmEmailStatusNote');
+
+    if (idEl) idEl.textContent = order.id;
+
+    const badge = getPaymentBadgeInfo(order);
+    if (pillEl) {
+      pillEl.textContent = badge.modalLabel;
+      pillEl.className = `status-pill ${badge.pillClass}`;
+    }
+
+    if (refWrap && refText) {
+      if (order.paymentMethod === 'HitPay' && order.hitpayRequestId) {
+        refText.textContent = order.hitpayRequestId;
+        refWrap.classList.remove('hidden');
+      } else {
+        refText.textContent = '';
+        refWrap.classList.add('hidden');
+      }
+    }
+
+    if (emailNote) {
+      const hasEmail = Boolean(order.hasEmail || order.customerEmail);
+      const sent = Boolean(order.emailReceiptSent || emailStatus?.sent);
+      if (!hasEmail) {
+        emailNote.textContent = '';
+        emailNote.className = 'confirm-email-note hidden';
+      } else if (sent) {
+        emailNote.textContent = 'Receipt emailed! We will also email you when your order is ready.';
+        emailNote.className = 'confirm-email-note';
+      } else if (emailStatus?.status === 'skipped_unconfigured') {
+        emailNote.textContent = 'Email saved for receipt & ready alerts (email service not yet configured on server).';
+        emailNote.className = 'confirm-email-note is-muted';
+      } else {
+        emailNote.textContent = 'Email saved on order; receipt delivery could not be completed right now.';
+        emailNote.className = 'confirm-email-note is-muted';
+      }
+    }
+  }
+
   function showToast(message, type = 'success') {
     const container = document.getElementById('toastContainer');
     if (!container) return;
@@ -184,9 +304,9 @@
     banner.classList.remove('hidden');
   }
 
-  /* 
-   * 3. SAFE API CLIENT (With Static/Offline Backend Guard sa Stackoverflow kinuha - Bred)
-   *  */
+  /* ==========================================================================
+   * 3. SAFE API CLIENT (With Static/Offline Backend Guard)
+   * ======================================================================== */
 
   async function apiFetch(url, options = {}) {
     const headers = { ...(options.headers || {}) };
@@ -234,9 +354,9 @@
     showToast('Session expired. Please sign in again.', 'error');
   }
 
-  /* 
-   * SILENT CUSTOMER BEHAVIOR TELEMETRY (Fire-and-Forget)
-   *  */
+  /* ==========================================================================
+   * 4. SILENT CUSTOMER BEHAVIOR TELEMETRY (Fire-and-Forget)
+   * ======================================================================== */
 
   function trackEvent(payload) {
     // Never log Staff/Admin portal sessions as customer engagement
@@ -259,9 +379,9 @@
     trackEvent({ type: 'page_view' });
   }
 
-  /* 
+  /* ==========================================================================
    * 5. MODAL, DRAWER & SCROLL-LOCK MANAGEMENT
-   *  */
+   * ======================================================================== */
 
   function syncScrollLock() {
     const anyModalOpen = Boolean(document.querySelector('.modal-backdrop:not(.hidden)'));
@@ -306,9 +426,9 @@
     openModal('confirmActionModal');
   }
 
-  /* 
+  /* ==========================================================================
    * 6. PUBLIC WEBSITE: MENU, DISH PREVIEW, CART & ORDER TRACKING
-   *  */
+   * ======================================================================== */
 
   async function loadMenu() {
     const items = await apiFetch('./api/menu');
@@ -479,49 +599,120 @@
 
     const btn = document.getElementById('placeOrderBtn');
     const customerName = document.getElementById('custNameInput').value.trim();
+    const customerEmail = (document.getElementById('custEmailInput')?.value || '').trim();
     const tableNumber = document.getElementById('custTableInput').value.trim();
+    const isHitPay = state.publicPaymentMethod === 'HitPay';
 
     if (!customerName) {
       showToast('Please enter your name.', 'error');
+      return;
+    }
+    if (!isValidOptionalEmail(customerEmail)) {
+      showToast('Please enter a valid email address or leave it blank.', 'error');
       return;
     }
 
     const elapsed = Math.round((Date.now() - state.menuStartTime) / 1000);
     const browseDurationSec = Math.min(3600, Math.max(3, elapsed));
 
+    let redirecting = false;
     btn.disabled = true;
-    btn.textContent = 'Placing Order...';
+    btn.dataset.busy = '1';
+    btn.textContent = isHitPay ? 'Creating HitPay Checkout...' : 'Placing Order...';
 
     try {
       const order = await apiFetch('./api/orders', {
         method: 'POST',
         body: {
           customerName,
+          customerEmail: customerEmail || undefined,
           orderType: state.publicOrderType,
           tableNumber: state.publicOrderType === 'Dine-In' ? tableNumber : '',
+          paymentMethod: state.publicPaymentMethod,
           source: 'Online',
           browseDurationSec,
           items: state.publicCart.map((c) => ({ itemId: c.id, qty: c.qty }))
         }
       });
 
+      if (isHitPay && order.checkoutUrl) {
+        if (!isSafeHitPayUrl(order.checkoutUrl)) {
+          throw new Error('Received an invalid HitPay checkout redirect URL.');
+        }
+        redirecting = true;
+        btn.textContent = 'Redirecting to HitPay...';
+        window.location.href = order.checkoutUrl;
+        return;
+      }
+
       state.publicCart = [];
       state.menuStartTime = Date.now();
       state.lastPlacedOrderId = order.id;
       document.getElementById('custNameInput').value = '';
+      if (document.getElementById('custEmailInput')) {
+        document.getElementById('custEmailInput').value = '';
+      }
       document.getElementById('custTableInput').value = '';
 
       saveRecentOrderId(order.id);
       renderPublicCart();
       closeCartDrawer();
 
-      document.getElementById('confirmOrderIdText').textContent = order.id;
+      populateOrderConfirmModal(order, order.emailStatus);
       openModal('orderConfirmModal');
     } catch (err) {
       showToast(err.message || 'Could not place order.', 'error');
     } finally {
-      btn.disabled = state.publicCart.length === 0;
-      btn.textContent = 'Place Order';
+      if (!redirecting) {
+        delete btn.dataset.busy;
+        btn.disabled = state.publicCart.length === 0;
+        updatePublicPaymentUI();
+      }
+    }
+  }
+
+  async function handleHitPayReturnIfPresent() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('payment') !== 'hitpay') return;
+
+    const orderId = (params.get('orderId') || '').trim().toUpperCase();
+    const reference = (params.get('reference') || '').trim();
+    const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+
+    if (!orderId) {
+      window.history.replaceState({}, document.title, cleanUrl);
+      return;
+    }
+
+    try {
+      const result = await apiFetch('./api/payments/hitpay/verify', {
+        method: 'POST',
+        body: { orderId, reference }
+      });
+
+      window.history.replaceState({}, document.title, cleanUrl);
+
+      if (result.verified && result.order) {
+        state.publicCart = [];
+        state.menuStartTime = Date.now();
+        state.lastPlacedOrderId = result.order.id;
+        if (document.getElementById('custNameInput')) document.getElementById('custNameInput').value = '';
+        if (document.getElementById('custEmailInput')) document.getElementById('custEmailInput').value = '';
+        if (document.getElementById('custTableInput')) document.getElementById('custTableInput').value = '';
+
+        saveRecentOrderId(result.order.id);
+        renderPublicCart();
+        closeCartDrawer();
+        populateOrderConfirmModal(result.order, result.emailStatus);
+        openModal('orderConfirmModal');
+      } else {
+        saveRecentOrderId(orderId);
+        showToast('HitPay payment was not completed. Your order is saved as Pending Payment.', 'error');
+      }
+    } catch {
+      window.history.replaceState({}, document.title, cleanUrl);
+      saveRecentOrderId(orderId);
+      showToast('HitPay payment was not completed. Your order is saved as Pending Payment.', 'error');
     }
   }
 
@@ -638,19 +829,29 @@
       ? `${order.orderType} · Table ${escapeHTML(order.tableNumber)}`
       : escapeHTML(order.orderType);
 
+    const payBadge = getPaymentBadgeInfo(order);
+    const isPaid = order.paymentStatus === 'Paid' || order.status === 'Completed';
+    const hitpayRefLine = order.paymentMethod === 'HitPay' && order.hitpayRequestId
+      ? `<div class="muted-text" style="font-size: 0.78rem; margin-top: 2px;">HitPay Ref: <code>${escapeHTML(order.hitpayRequestId)}</code></div>`
+      : '';
+
     container.classList.remove('hidden');
     container.innerHTML = `
       <div class="track-header-row">
         <div>
           <strong class="tabular" style="font-size: 1.15rem;">${escapeHTML(order.id)}</strong>
           <div class="muted-text">${escapeHTML(order.customerName)} &middot; ${typeMeta} &middot; ${escapeHTML(formatDisplayDateTime(order.createdAt))}</div>
+          ${hitpayRefLine}
         </div>
-        <span class="status-pill ${getStatusPillClass(order.status)}">${escapeHTML(order.status)}</span>
+        <div class="track-pill-group">
+          <span class="status-pill ${payBadge.pillClass}">${escapeHTML(payBadge.trackLabel)}</span>
+          <span class="status-pill ${getStatusPillClass(order.status)}">${escapeHTML(order.status)}</span>
+        </div>
       </div>
       ${progressHtml}
       <ul class="track-items-list">${itemsHtml}</ul>
       <div class="cart-total-row">
-        <span>Total Paid</span>
+        <span>${isPaid ? 'Total Paid' : 'Total Due'}</span>
         <strong class="tabular">${formatPeso(order.total)}</strong>
       </div>
       ${ratingHtml}
@@ -670,9 +871,9 @@
     }
   }
 
-  /* 
+  /* ==========================================================================
    * 7. AUTHENTICATION & ROLE-BASED PORTAL ROUTING
-   *  */
+   * ======================================================================== */
 
   function updatePublicNavAuthButton() {
     const btn = document.getElementById('openPortalOrLoginBtn');
@@ -806,9 +1007,9 @@
     }
   }
 
-  /* 
+  /* ==========================================================================
    * 8. ADMIN OWNER ANALYTICS DASHBOARD (8 KPIs, 4 Charts, 4 Tables, Insights, CSV)
-   *  */
+   * ======================================================================== */
 
   async function loadAdminAnalytics() {
     if (!state.user || state.user.role !== 'admin') return;
@@ -1730,9 +1931,9 @@
     }
   }
 
-  /* 
+  /* ==========================================================================
    * 10. LIVE ORDER QUEUE & RECEIPT MODAL
-   *  */
+   * ======================================================================== */
 
   async function loadPortalOrders() {
     const orders = await apiFetch('./api/orders');
@@ -1766,14 +1967,24 @@
       const typeDetail = o.orderType === 'Dine-In' && o.tableNumber
         ? `Dine-In (T-${escapeHTML(o.tableNumber)})`
         : escapeHTML(o.orderType);
+      const payBadge = getPaymentBadgeInfo(o);
+      const emailHtml = o.customerEmail
+        ? `<div class="queue-customer-email">${escapeHTML(o.customerEmail)}</div>`
+        : '';
 
       return `
         <tr>
           <td class="tabular"><strong>${escapeHTML(o.id)}</strong></td>
           <td class="muted-text tabular">${escapeHTML(formatDisplayDateTime(o.createdAt))}</td>
-          <td>${escapeHTML(o.customerName)}</td>
           <td>
-            <span class="status-pill ${o.source === 'Online' ? 'pill-neutral' : 'pill-success'}">${escapeHTML(o.source)}</span>
+            <div>${escapeHTML(o.customerName)}</div>
+            ${emailHtml}
+          </td>
+          <td>
+            <div class="queue-meta-pills">
+              <span class="status-pill ${o.source === 'Online' ? 'pill-neutral' : 'pill-success'}">${escapeHTML(o.source)}</span>
+              <span class="status-pill ${payBadge.pillClass}">${escapeHTML(payBadge.queueLabel)}</span>
+            </div>
             <div class="muted-text" style="font-size: 0.78rem; margin-top: 2px;">${typeDetail}</div>
           </td>
           <td style="max-width: 240px; overflow-wrap: break-word;">${itemsSummary}</td>
@@ -1802,7 +2013,11 @@
       });
       const idx = state.orders.findIndex((o) => String(o.id) === String(orderId));
       if (idx !== -1) state.orders[idx] = updated;
-      showToast(`${orderId} updated to ${newStatus}`);
+      if (updated.emailNotification?.sent) {
+        showToast(`${orderId} updated to ${newStatus} · Ready email sent.`);
+      } else {
+        showToast(`${orderId} updated to ${newStatus}`);
+      }
     } catch (err) {
       showToast(err.message || 'Could not update status.', 'error');
       renderOrdersTable();
@@ -1814,6 +2029,10 @@
     const typeText = order.orderType === 'Dine-In' && order.tableNumber
       ? `Dine-In (Table ${escapeHTML(order.tableNumber)})`
       : escapeHTML(order.orderType);
+    const payBadge = getPaymentBadgeInfo(order);
+    const hitpayReceiptRow = order.paymentMethod === 'HitPay' && order.hitpayRequestId
+      ? `<div class="receipt-meta-row"><span>HitPay Ref</span><span class="tabular">${escapeHTML(order.hitpayRequestId)}</span></div>`
+      : '';
 
     const itemsHtml = (order.items || []).map((i) => `
       <div class="receipt-line">
@@ -1829,6 +2048,8 @@
         <div class="receipt-meta-row"><span>Customer</span><span>${escapeHTML(order.customerName)}</span></div>
         <div class="receipt-meta-row"><span>Type</span><span>${typeText}</span></div>
         <div class="receipt-meta-row"><span>Channel</span><span>${escapeHTML(order.source)} (${escapeHTML(order.recordedBy || order.source)})</span></div>
+        <div class="receipt-meta-row"><span>Payment</span><strong>${escapeHTML(payBadge.receiptLabel)}</strong></div>
+        ${hitpayReceiptRow}
         <div class="receipt-meta-row"><span>Status</span><span>${escapeHTML(order.status)}</span></div>
       </div>
       <div>${itemsHtml}</div>
@@ -1849,9 +2070,9 @@
     }, 300);
   }
 
-  /* 
+  /* ==========================================================================
    * 11. STAFF QUICK STOCK TOGGLE & ADMIN MENU CRUD
-   *  */
+   * ======================================================================== */
 
   function renderStaffStockTable() {
     const tbody = document.getElementById('staffStockTableBody');
@@ -2542,6 +2763,9 @@
           b.classList.toggle('active', b.dataset.value === state.publicOrderType);
         });
         document.getElementById('publicTableGroup').classList.toggle('hidden', state.publicOrderType !== 'Dine-In');
+      } else if (action === 'public-payment-method') {
+        state.publicPaymentMethod = target.dataset.value === 'HitPay' ? 'HitPay' : 'Cash';
+        updatePublicPaymentUI();
       } else if (action === 'track-chip') {
         trackOrderById(id);
       } else if (action === 'rate-order') {
@@ -2664,6 +2888,7 @@
 
   document.addEventListener('DOMContentLoaded', async () => {
     bindEventsOnce();
+    updatePublicPaymentUI();
     renderPublicCart();
     renderRecentOrderChips();
     updatePublicNavAuthButton();
@@ -2671,6 +2896,7 @@
     try {
       await loadMenu();
       logInitialPageView();
+      await handleHitPayReturnIfPresent();
     } catch {
       document.getElementById('publicMenuGrid').innerHTML =
         `<div class="card empty-cell" style="grid-column: 1 / -1;">Unable to load menu. Start the Node.js server with <code>npm start</code>.</div>`;

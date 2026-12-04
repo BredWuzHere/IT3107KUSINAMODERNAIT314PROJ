@@ -1,6 +1,6 @@
 /**
- * Kusina Moderna — Express Backend Server BREDWUZHEREBLEHHHHHH
- * IT 314 Web Systems & Technologies (BSIT 3107, Group 11 Business Analytics Track)
+ * Kusina Moderna — Express Backend Server
+ * IT 314 Web Systems & Technologies (BSIT 3107, Group 11 — Business Analytics Track)
  *
  * Uses Express + built-in Node.js modules (fs, path, crypto, url) with local JSON storage.
  */
@@ -13,6 +13,8 @@ import { fileURLToPath } from 'url';
 
 type Role = 'staff' | 'admin';
 type OrderStatus = 'Pending' | 'Preparing' | 'Ready' | 'Completed' | 'Cancelled';
+type PaymentMethod = 'Cash' | 'HitPay';
+type PaymentStatus = 'Unpaid' | 'Pending Payment' | 'Paid' | 'Failed';
 
 interface UserRecord {
   id: string;
@@ -61,6 +63,15 @@ interface OrderRecord {
   status: OrderStatus;
   rating: number | null;
   createdAt: string;
+  customerEmail?: string | null;
+  paymentMethod?: PaymentMethod;
+  paymentStatus?: PaymentStatus;
+  hitpayRequestId?: string | null;
+  hitpayCurrency?: string | null;
+  hitpayChargedAmount?: number | null;
+  paidAt?: string | null;
+  emailReceiptSent?: boolean;
+  emailReadySent?: boolean;
 }
 
 interface DatabaseSchema {
@@ -83,12 +94,20 @@ interface DatabaseSchema {
 
 interface AuthenticatedRequest extends Request {
   currentUser?: UserRecord;
+  rawBody?: Buffer;
+}
+
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
 }
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+// Trust first reverse proxy (Render / Cloud Run) so req.protocol resolves HTTPS accurately
+app.set('trust proxy', 1);
+
 const PORT = Number(process.env.PORT) || 3000;
 const DB_DIR = path.resolve(__dirname, 'data');
 const DB_PATH = path.resolve(DB_DIR, 'database.json');
@@ -109,8 +128,33 @@ const ALLOWED_IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg'];
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
-// Parse JSON request bodies safely (10MB supports base64 dish photo uploads)
-app.use(express.json({ limit: '10mb' }));
+// HitPay Sandbox Payment Requests API configuration (strictly server-side env vars)
+const HITPAY_API_KEY = (process.env.HITPAY_API_KEY || '').trim();
+const HITPAY_SALT = (process.env.HITPAY_SALT || '').trim();
+const HITPAY_API_BASE_URL = (process.env.HITPAY_API_BASE_URL || 'https://api.sandbox.hit-pay.com')
+  .trim()
+  .replace(/\/+$/, '');
+const HITPAY_CURRENCY = (process.env.HITPAY_CURRENCY || 'PHP').trim().toUpperCase();
+const HITPAY_PHP_TO_SGD_RATE = (() => {
+  const parsed = Number(process.env.HITPAY_PHP_TO_SGD_RATE || 43);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 43;
+})();
+
+// Automated Customer Email configuration (Brevo / Resend REST API — server-side env vars)
+const EMAIL_PROVIDER = (process.env.EMAIL_PROVIDER || 'auto').trim().toLowerCase();
+const BREVO_API_KEY = (process.env.BREVO_API_KEY || '').trim();
+const RESEND_API_KEY = (process.env.RESEND_API_KEY || '').trim();
+const EMAIL_FROM = (process.env.EMAIL_FROM || '').trim();
+const EMAIL_FROM_NAME = (process.env.EMAIL_FROM_NAME || 'Kusina Moderna').trim();
+
+// Parse JSON & URL-encoded bodies safely (capturing rawBody for HitPay webhook HMAC checks)
+const captureRawBody = (req: RawBodyRequest, _res: Response, buf: Buffer) => {
+  if (buf && buf.length > 0) {
+    req.rawBody = Buffer.from(buf);
+  }
+};
+app.use(express.json({ limit: '10mb', verify: captureRawBody }));
+app.use(express.urlencoded({ extended: false, verify: captureRawBody }));
 
 // Mount /images BEFORE general static assets so newly uploaded dish photos load immediately
 app.use('/images', express.static(IMAGES_DIR));
@@ -118,9 +162,9 @@ app.use('/images', express.static(IMAGES_DIR));
 // Serve static frontend files from /public
 app.use(express.static(PUBLIC_DIR));
 
-/* 
+/* ============================================================================
  * PASSWORD HASHING & SIGNED SESSION TOKEN HELPERS
- *  */
+ * ========================================================================== */
 
 function hashPassword(plain: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -202,9 +246,9 @@ function extractBearerToken(req: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
-/* 
+/* ============================================================================
  * DATABASE HELPERS (Crash-Resilient Local JSON Storage)
- *  */
+ * ========================================================================== */
 
 function getDefaultDB(): DatabaseSchema {
   return {
@@ -394,9 +438,535 @@ function generateOrderId(orders: OrderRecord[]): string {
   return `ORD-${maxNum + 1}`;
 }
 
-/* 
+/* ============================================================================
+ * HITPAY SANDBOX PAYMENT GATEWAY & AUTOMATED EMAIL NOTIFICATION HELPERS
+ * ========================================================================== */
+
+interface EmailDispatchResult {
+  sent: boolean;
+  provider: 'brevo' | 'resend' | null;
+  status: 'sent' | 'skipped_no_email' | 'skipped_already_sent' | 'skipped_unconfigured' | 'failed';
+  error?: string;
+}
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function sanitizeCustomerEmail(input: unknown): { email: string | null; valid: boolean } {
+  const raw = String(input ?? '').trim().toLowerCase();
+  if (!raw) return { email: null, valid: true };
+  if (raw.length > 160 || !EMAIL_REGEX.test(raw)) {
+    return { email: null, valid: false };
+  }
+  return { email: raw, valid: true };
+}
+
+function escapeEmailHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatPesoServer(amount: number): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  return `₱${safe.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function resolveAppOrigin(req: Request): string {
+  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (configured && /^https?:\/\/[^/\s]+/i.test(configured) && !configured.includes('MY_APP_URL')) {
+    return configured;
+  }
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : req.protocol || 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`)
+    .split(',')[0]
+    .trim();
+  return `${proto}://${host}`;
+}
+
+function isSafeHitPayCheckoutUrl(urlStr: unknown): boolean {
+  if (typeof urlStr !== 'string' || !urlStr.trim()) return false;
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'hit-pay.com' || host.endsWith('.hit-pay.com');
+  } catch {
+    return false;
+  }
+}
+
+function getNormalizedPaymentMethod(order: OrderRecord): PaymentMethod {
+  return order.paymentMethod === 'HitPay' ? 'HitPay' : 'Cash';
+}
+
+function getNormalizedPaymentStatus(order: OrderRecord): PaymentStatus {
+  if (
+    order.paymentStatus === 'Paid' ||
+    order.paymentStatus === 'Pending Payment' ||
+    order.paymentStatus === 'Failed' ||
+    order.paymentStatus === 'Unpaid'
+  ) {
+    return order.paymentStatus;
+  }
+  return getNormalizedPaymentMethod(order) === 'HitPay' ? 'Pending Payment' : 'Unpaid';
+}
+
+function getPublicOrderSummary(order: OrderRecord) {
+  return {
+    id: order.id,
+    customerName: order.customerName,
+    orderType: order.orderType,
+    tableNumber: order.tableNumber,
+    source: order.source,
+    status: order.status,
+    total: order.total,
+    rating: order.rating,
+    createdAt: order.createdAt,
+    paymentMethod: getNormalizedPaymentMethod(order),
+    paymentStatus: getNormalizedPaymentStatus(order),
+    hitpayRequestId: order.hitpayRequestId || null,
+    hitpayCurrency: order.hitpayCurrency || null,
+    hitpayChargedAmount: order.hitpayChargedAmount ?? null,
+    paidAt: order.paidAt || null,
+    hasEmail: Boolean(order.customerEmail),
+    emailReceiptSent: Boolean(order.emailReceiptSent),
+    items: (order.items || []).map((i) => ({
+      itemId: i.itemId,
+      name: i.name,
+      category: i.category,
+      qty: i.qty,
+      price: i.price
+    }))
+  };
+}
+
+async function createHitPayPaymentRequest(
+  order: OrderRecord,
+  origin: string
+): Promise<{
+  requestId: string;
+  checkoutUrl: string;
+  currency: string;
+  chargedAmount: number;
+}> {
+  if (!HITPAY_API_KEY) {
+    throw new Error('HitPay Sandbox is not configured on the server yet. Set HITPAY_API_KEY in environment variables.');
+  }
+
+  const endpoint = `${HITPAY_API_BASE_URL}/v1/payment-requests`;
+  const redirectUrl = `${origin}/?payment=hitpay&orderId=${encodeURIComponent(order.id)}`;
+  const webhookUrl = `${origin}/api/payments/hitpay/webhook`;
+  const itemsLabel = order.items.map((i) => `${i.qty}x ${i.name}`).join(', ').slice(0, 180);
+
+  const attemptCreate = async (currency: string, phpTotal: number) => {
+    const rawAmount = currency === 'SGD' ? phpTotal / HITPAY_PHP_TO_SGD_RATE : phpTotal;
+    const chargedAmount = Math.max(0.5, Math.round(rawAmount * 100) / 100);
+
+    const payload: Record<string, unknown> = {
+      amount: chargedAmount.toFixed(2),
+      currency,
+      reference_number: order.id,
+      purpose: `Kusina Moderna Order ${order.id}: ${itemsLabel}`,
+      name: order.customerName,
+      redirect_url: redirectUrl,
+      webhook: webhookUrl
+    };
+    if (order.customerEmail) {
+      payload.email = order.customerEmail;
+    }
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-BUSINESS-API-KEY': HITPAY_API_KEY,
+        'X-Requested-With': 'XMLHttpRequest'
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12000)
+    });
+
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    try {
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = {};
+    }
+
+    return { ok: res.ok, status: res.status, json, text, currency, chargedAmount };
+  };
+
+  let result = await attemptCreate(HITPAY_CURRENCY, order.total);
+
+  // Automatic SGD conversion fallback if sandbox merchant account does not support PHP
+  if (!result.ok && HITPAY_CURRENCY === 'PHP' && (result.status === 400 || result.status === 422)) {
+    const errText = `${JSON.stringify(result.json)} ${result.text}`.toLowerCase();
+    if (errText.includes('currency') || errText.includes('php') || errText.includes('payment_method')) {
+      result = await attemptCreate('SGD', order.total);
+    }
+  }
+
+  if (!result.ok) {
+    const remoteMsg =
+      (typeof result.json?.message === 'string' && result.json.message) ||
+      (typeof result.json?.error === 'string' && result.json.error) ||
+      `HitPay Sandbox returned HTTP ${result.status}`;
+    throw new Error(`Could not initiate HitPay checkout: ${remoteMsg}`);
+  }
+
+  const requestId = String(result.json?.id || '').trim();
+  const checkoutUrl = String(result.json?.url || '').trim();
+
+  if (!requestId || !isSafeHitPayCheckoutUrl(checkoutUrl)) {
+    throw new Error('HitPay returned an invalid checkout session URL.');
+  }
+
+  return {
+    requestId,
+    checkoutUrl,
+    currency: result.currency,
+    chargedAmount: result.chargedAmount
+  };
+}
+
+async function fetchHitPayPaymentRequest(requestId: string): Promise<{
+  id: string;
+  status: string;
+  referenceNumber: string;
+}> {
+  if (!HITPAY_API_KEY) {
+    throw new Error('HitPay Sandbox API key is not configured on the server.');
+  }
+  const cleanId = String(requestId || '').trim();
+  if (!cleanId || !/^[a-zA-Z0-9_-]{4,120}$/.test(cleanId)) {
+    throw new Error('Invalid HitPay Payment Request ID.');
+  }
+
+  const endpoint = `${HITPAY_API_BASE_URL}/v1/payment-requests/${encodeURIComponent(cleanId)}`;
+  const res = await fetch(endpoint, {
+    method: 'GET',
+    headers: {
+      'X-BUSINESS-API-KEY': HITPAY_API_KEY,
+      'X-Requested-With': 'XMLHttpRequest'
+    },
+    signal: AbortSignal.timeout(12000)
+  });
+
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = text ? JSON.parse(text) : {};
+  } catch {
+    json = {};
+  }
+
+  if (!res.ok) {
+    const msg =
+      (typeof json?.message === 'string' && json.message) ||
+      `HitPay verification failed (HTTP ${res.status})`;
+    throw new Error(msg);
+  }
+
+  return {
+    id: String(json?.id || cleanId),
+    status: String(json?.status || 'pending').toLowerCase(),
+    referenceNumber: String(json?.reference_number || '')
+  };
+}
+
+function timingSafeHexEqual(expectedHex: string, providedHex: string): boolean {
+  const cleanExpected = expectedHex.trim().toLowerCase();
+  const cleanProvided = providedHex.trim().toLowerCase();
+  if (!cleanExpected || !cleanProvided || cleanExpected.length !== cleanProvided.length) {
+    return false;
+  }
+  try {
+    const a = Buffer.from(cleanExpected, 'utf8');
+    const b = Buffer.from(cleanProvided, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function verifyHitPayWebhookSignature(req: RawBodyRequest): boolean {
+  if (!HITPAY_SALT) return false;
+
+  // 1. Modern HitPay Event Webhook: HMAC-SHA256 over raw body bytes using Hitpay-Signature header
+  const headerSig = String(req.headers['hitpay-signature'] || '').trim();
+  if (headerSig && req.rawBody && req.rawBody.length > 0) {
+    const computed = crypto.createHmac('sha256', HITPAY_SALT).update(req.rawBody).digest('hex');
+    if (timingSafeHexEqual(computed, headerSig)) {
+      return true;
+    }
+  }
+
+  // 2. Legacy Payment-Request Callback: HMAC-SHA256 over sorted key+value pairs (excluding hmac)
+  const body = req.body;
+  if (body && typeof body === 'object' && typeof body.hmac === 'string' && body.hmac.trim()) {
+    const providedHmac = body.hmac.trim();
+    const keys = Object.keys(body)
+      .filter((k) => k !== 'hmac')
+      .sort();
+    const concat = keys
+      .map((k) => {
+        const val = body[k];
+        return `${k}${val === null || val === undefined ? '' : String(val)}`;
+      })
+      .join('');
+    const computedLegacy = crypto.createHmac('sha256', HITPAY_SALT).update(concat, 'utf8').digest('hex');
+    if (timingSafeHexEqual(computedLegacy, providedHmac)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function buildOrderReceiptEmail(order: OrderRecord): { subject: string; html: string; text: string } {
+  const paymentMethod = getNormalizedPaymentMethod(order);
+  const paymentStatus = getNormalizedPaymentStatus(order);
+  const paymentLine =
+    paymentMethod === 'HitPay'
+      ? `HitPay Sandbox (${paymentStatus})`
+      : 'Cash at Counter';
+  const typeLine =
+    order.orderType === 'Dine-In' && order.tableNumber
+      ? `Dine-In · Table ${order.tableNumber}`
+      : order.orderType;
+
+  const itemRowsHtml = order.items
+    .map(
+      (i) => `
+      <tr>
+        <td style="padding: 8px 0; border-bottom: 1px solid #EFEFF2; color: #1D1D1F; font-size: 14px;">${i.qty}&times; ${escapeEmailHtml(i.name)}</td>
+        <td style="padding: 8px 0; border-bottom: 1px solid #EFEFF2; color: #1D1D1F; font-size: 14px; text-align: right; font-variant-numeric: tabular-nums;">${escapeEmailHtml(formatPesoServer(i.price * i.qty))}</td>
+      </tr>`
+    )
+    .join('');
+
+  const hitpayRefRow = order.hitpayRequestId
+    ? `<p style="margin: 4px 0 0; font-size: 12px; color: #6E6E73;">HitPay Reference: <code style="background:#EFEFF2;padding:2px 6px;border-radius:4px;">${escapeEmailHtml(order.hitpayRequestId)}</code></p>`
+    : '';
+
+  const html = `
+  <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; background: #F5F5F7; padding: 28px 16px; color: #1D1D1F;">
+    <div style="max-width: 520px; margin: 0 auto; background: #FFFFFF; border-radius: 16px; padding: 28px; border: 1px solid #E5E5EA;">
+      <p style="margin: 0 0 6px; font-size: 12px; font-weight: 600; color: #6E6E73; text-transform: uppercase; letter-spacing: 0.06em;">Kusina Moderna · Elevated Lutong Bahay</p>
+      <h1 style="margin: 0 0 8px; font-size: 22px; font-weight: 700; color: #1D1D1F;">Order Confirmed</h1>
+      <p style="margin: 0 0 20px; font-size: 14px; color: #6E6E73;">Hi ${escapeEmailHtml(order.customerName)}, we have received your order and sent it straight to our kitchen.</p>
+
+      <div style="background: #F5F5F7; border-radius: 12px; padding: 14px 16px; margin-bottom: 20px;">
+        <p style="margin: 0; font-size: 12px; color: #6E6E73;">Order Reference ID</p>
+        <p style="margin: 2px 0 6px; font-size: 20px; font-weight: 700; letter-spacing: 0.03em;">${escapeEmailHtml(order.id)}</p>
+        <p style="margin: 0; font-size: 13px; color: #1D1D1F;">${escapeEmailHtml(typeLine)} &middot; <strong>${escapeEmailHtml(paymentLine)}</strong></p>
+        ${hitpayRefRow}
+      </div>
+
+      <table style="width: 100%; border-collapse: collapse; margin-bottom: 14px;">
+        <tbody>${itemRowsHtml}</tbody>
+      </table>
+
+      <div style="display: flex; justify-content: space-between; padding-top: 12px; border-top: 2px solid #1D1D1F; font-size: 16px; font-weight: 700;">
+        <span>Total</span>
+        <span>${escapeEmailHtml(formatPesoServer(order.total))}</span>
+      </div>
+
+      <p style="margin: 22px 0 0; font-size: 12px; color: #6E6E73; line-height: 1.5;">
+        We will send you another email as soon as your meal is ready. Thank you for dining with Kusina Moderna.
+      </p>
+    </div>
+  </div>`;
+
+  const itemsText = order.items
+    .map((i) => `- ${i.qty}x ${i.name}: ${formatPesoServer(i.price * i.qty)}`)
+    .join('\n');
+  const text = `Kusina Moderna — Order Confirmed (${order.id})\n\nHi ${order.customerName},\nType: ${typeLine}\nPayment: ${paymentLine}\n\nItems:\n${itemsText}\n\nTotal: ${formatPesoServer(order.total)}\n\nWe'll email you when your order is ready!`;
+
+  return {
+    subject: `Kusina Moderna Receipt — ${order.id} (${paymentStatus === 'Paid' ? 'Paid' : 'Order Received'})`,
+    html,
+    text
+  };
+}
+
+function buildOrderReadyEmail(order: OrderRecord): { subject: string; html: string; text: string } {
+  const isDineIn = order.orderType === 'Dine-In';
+  const pickupNote = isDineIn
+    ? order.tableNumber
+      ? `Our team is bringing your meal to Table ${order.tableNumber} shortly.`
+      : 'Our team is serving your meal shortly.'
+    : 'Your take-out bag is freshly packed and ready for pickup at the counter.';
+
+  const html = `
+  <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; background: #F5F5F7; padding: 28px 16px; color: #1D1D1F;">
+    <div style="max-width: 520px; margin: 0 auto; background: #FFFFFF; border-radius: 16px; padding: 28px; border: 1px solid #E5E5EA;">
+      <p style="margin: 0 0 6px; font-size: 12px; font-weight: 600; color: #2E7D52; text-transform: uppercase; letter-spacing: 0.06em;">Order Ready · Kusina Moderna</p>
+      <h1 style="margin: 0 0 10px; font-size: 22px; font-weight: 700; color: #1D1D1F;">Your order ${escapeEmailHtml(order.id)} is ready!</h1>
+      <p style="margin: 0 0 18px; font-size: 14px; color: #6E6E73; line-height: 1.55;">
+        Hi ${escapeEmailHtml(order.customerName)}, ${escapeEmailHtml(pickupNote)}
+      </p>
+      <div style="background: #EDF7F1; border-radius: 12px; padding: 14px 16px; color: #2E7D52; font-size: 14px; font-weight: 600;">
+        Status: Ready &middot; Total: ${escapeEmailHtml(formatPesoServer(order.total))}
+      </div>
+      <p style="margin: 20px 0 0; font-size: 12px; color: #6E6E73;">
+        Enjoy your meal! Once completed, you can rate your experience on our Track Order page using ${escapeEmailHtml(order.id)}.
+      </p>
+    </div>
+  </div>`;
+
+  const text = `Kusina Moderna — Your order ${order.id} is ready!\n\nHi ${order.customerName},\n${pickupNote}\nTotal: ${formatPesoServer(order.total)}\n\nEnjoy your meal!`;
+
+  return {
+    subject: `Your Kusina Moderna order ${order.id} is Ready!`,
+    html,
+    text
+  };
+}
+
+async function sendTransactionalEmail(params: {
+  to: string;
+  toName: string;
+  subject: string;
+  html: string;
+  text: string;
+}): Promise<EmailDispatchResult> {
+  const useBrevo =
+    (EMAIL_PROVIDER === 'brevo' && Boolean(BREVO_API_KEY)) ||
+    (EMAIL_PROVIDER === 'auto' && Boolean(BREVO_API_KEY));
+  const useResend =
+    !useBrevo &&
+    ((EMAIL_PROVIDER === 'resend' && Boolean(RESEND_API_KEY)) ||
+      (EMAIL_PROVIDER === 'auto' && Boolean(RESEND_API_KEY)));
+
+  if (!useBrevo && !useResend) {
+    return { sent: false, provider: null, status: 'skipped_unconfigured' };
+  }
+
+  try {
+    if (useBrevo) {
+      const senderEmail = EMAIL_FROM || 'no-reply@kusinamoderna.local';
+      const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'accept': 'application/json',
+          'content-type': 'application/json',
+          'api-key': BREVO_API_KEY
+        },
+        body: JSON.stringify({
+          sender: { name: EMAIL_FROM_NAME, email: senderEmail },
+          to: [{ email: params.to, name: params.toName }],
+          subject: params.subject,
+          htmlContent: params.html,
+          textContent: params.text
+        }),
+        signal: AbortSignal.timeout(7000)
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        console.warn('Brevo email API returned non-OK:', res.status, errBody.slice(0, 200));
+        return { sent: false, provider: 'brevo', status: 'failed', error: `Brevo HTTP ${res.status}` };
+      }
+      return { sent: true, provider: 'brevo', status: 'sent' };
+    }
+
+    // Resend REST API
+    const fromHeader = EMAIL_FROM
+      ? `${EMAIL_FROM_NAME} <${EMAIL_FROM}>`
+      : `${EMAIL_FROM_NAME} <onboarding@resend.dev>`;
+
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${RESEND_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: fromHeader,
+        to: [params.to],
+        subject: params.subject,
+        html: params.html,
+        text: params.text
+      }),
+      signal: AbortSignal.timeout(7000)
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => '');
+      console.warn('Resend email API returned non-OK:', res.status, errBody.slice(0, 200));
+      return { sent: false, provider: 'resend', status: 'failed', error: `Resend HTTP ${res.status}` };
+    }
+    return { sent: true, provider: 'resend', status: 'sent' };
+  } catch (err) {
+    console.warn('Email dispatch error:', err instanceof Error ? err.message : err);
+    return {
+      sent: false,
+      provider: useBrevo ? 'brevo' : 'resend',
+      status: 'failed',
+      error: err instanceof Error ? err.message : 'Email request failed'
+    };
+  }
+}
+
+async function dispatchOrderReceiptIfNeeded(
+  order: OrderRecord,
+  db: DatabaseSchema
+): Promise<EmailDispatchResult> {
+  if (!order.customerEmail) {
+    return { sent: false, provider: null, status: 'skipped_no_email' };
+  }
+  if (order.emailReceiptSent) {
+    return { sent: true, provider: null, status: 'skipped_already_sent' };
+  }
+  const email = buildOrderReceiptEmail(order);
+  const result = await sendTransactionalEmail({
+    to: order.customerEmail,
+    toName: order.customerName,
+    subject: email.subject,
+    html: email.html,
+    text: email.text
+  });
+  if (result.sent) {
+    order.emailReceiptSent = true;
+    writeDB(db);
+  }
+  return result;
+}
+
+async function dispatchOrderReadyIfNeeded(
+  order: OrderRecord,
+  db: DatabaseSchema
+): Promise<EmailDispatchResult> {
+  if (!order.customerEmail) {
+    return { sent: false, provider: null, status: 'skipped_no_email' };
+  }
+  if (order.emailReadySent) {
+    return { sent: true, provider: null, status: 'skipped_already_sent' };
+  }
+  const email = buildOrderReadyEmail(order);
+  const result = await sendTransactionalEmail({
+    to: order.customerEmail,
+    toName: order.customerName,
+    subject: email.subject,
+    html: email.html,
+    text: email.text
+  });
+  if (result.sent) {
+    order.emailReadySent = true;
+    writeDB(db);
+  }
+  return result;
+}
+
+/* ============================================================================
  * LIVE ROLE-BASED AUTHENTICATION MIDDLEWARE
- *  */
+ * ========================================================================== */
 
 function requireAuth(allowedRoles?: Role[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
@@ -702,25 +1272,8 @@ app.get('/api/orders/track/:id', (req: Request, res: Response) => {
     return res.status(404).json({ error: `Order "${queryId}" was not found.` });
   }
 
-  // Return public-safe order summary (omit internal cost breakdown)
-  return res.json({
-    id: order.id,
-    customerName: order.customerName,
-    orderType: order.orderType,
-    tableNumber: order.tableNumber,
-    source: order.source,
-    status: order.status,
-    total: order.total,
-    rating: order.rating,
-    createdAt: order.createdAt,
-    items: (order.items || []).map((i) => ({
-      itemId: i.itemId,
-      name: i.name,
-      category: i.category,
-      qty: i.qty,
-      price: i.price
-    }))
-  });
+  // Return public-safe order summary (omit internal cost breakdown and raw customer email)
+  return res.json(getPublicOrderSummary(order));
 });
 
 // Public customer 1-5 star rating for completed orders
@@ -753,8 +1306,17 @@ app.patch('/api/orders/:id/rate', (req: Request, res: Response) => {
 });
 
 // Create a new Order (Online public OR Walk-In POS authenticated)
-app.post('/api/orders', (req: Request, res: Response) => {
-  const { customerName, orderType, tableNumber, items, source, browseDurationSec } = req.body || {};
+app.post('/api/orders', async (req: Request, res: Response) => {
+  const {
+    customerName,
+    customerEmail,
+    orderType,
+    tableNumber,
+    items,
+    source,
+    browseDurationSec,
+    paymentMethod
+  } = req.body || {};
 
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'Order must contain at least one menu item.' });
@@ -783,6 +1345,14 @@ app.post('/api/orders', (req: Request, res: Response) => {
   if (!resolvedCustomer) {
     return res.status(400).json({ error: 'Customer name is required.' });
   }
+
+  const parsedEmail = sanitizeCustomerEmail(customerEmail);
+  if (!parsedEmail.valid) {
+    return res.status(400).json({ error: 'Please enter a valid email address or leave it blank.' });
+  }
+
+  const resolvedPaymentMethod: PaymentMethod =
+    finalSource === 'Online' && paymentMethod === 'HitPay' ? 'HitPay' : 'Cash';
 
   const cleanType: 'Dine-In' | 'Take-Out' = orderType === 'Take-Out' ? 'Take-Out' : 'Dine-In';
   const cleanTable = cleanType === 'Dine-In' ? String(tableNumber || '').trim().slice(0, 20) : '';
@@ -829,6 +1399,7 @@ app.post('/api/orders', (req: Request, res: Response) => {
   const newOrder: OrderRecord = {
     id: generateOrderId(db.orders),
     customerName: resolvedCustomer.slice(0, 80),
+    customerEmail: parsedEmail.email,
     orderType: cleanType,
     tableNumber: cleanTable,
     source: finalSource,
@@ -839,14 +1410,184 @@ app.post('/api/orders', (req: Request, res: Response) => {
     browseDurationSec: safeBrowseSec,
     status: 'Pending',
     rating: null,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    paymentMethod: resolvedPaymentMethod,
+    paymentStatus: resolvedPaymentMethod === 'HitPay' ? 'Pending Payment' : 'Unpaid',
+    hitpayRequestId: null,
+    hitpayCurrency: null,
+    hitpayChargedAmount: null,
+    paidAt: null,
+    emailReceiptSent: false,
+    emailReadySent: false
   };
 
+  // HitPay Sandbox Checkout Flow: create payment request before persisting so failed gateways never orphan orders
+  if (resolvedPaymentMethod === 'HitPay') {
+    try {
+      const origin = resolveAppOrigin(req);
+      const hp = await createHitPayPaymentRequest(newOrder, origin);
+      newOrder.hitpayRequestId = hp.requestId;
+      newOrder.hitpayCurrency = hp.currency;
+      newOrder.hitpayChargedAmount = hp.chargedAmount;
+
+      db.orders.push(newOrder);
+      if (!writeDB(db)) {
+        return res.status(500).json({ error: 'Failed to record order.' });
+      }
+      return res.status(201).json({
+        ...getPublicOrderSummary(newOrder),
+        checkoutUrl: hp.checkoutUrl
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to start HitPay Sandbox checkout.';
+      const statusCode = !HITPAY_API_KEY ? 503 : 502;
+      return res.status(statusCode).json({ error: msg });
+    }
+  }
+
+  // Standard Cash at Counter / Walk-In POS Order Flow
   db.orders.push(newOrder);
   if (!writeDB(db)) {
     return res.status(500).json({ error: 'Failed to record order.' });
   }
-  return res.status(201).json(newOrder);
+
+  let emailStatus: EmailDispatchResult = { sent: false, provider: null, status: 'skipped_no_email' };
+  if (newOrder.customerEmail) {
+    emailStatus = await dispatchOrderReceiptIfNeeded(newOrder, db);
+  }
+
+  return res.status(201).json({
+    ...(finalSource === 'Walk-In POS' ? newOrder : getPublicOrderSummary(newOrder)),
+    emailStatus
+  });
+});
+
+// Verify HitPay Sandbox Payment Request server-side after customer redirect return
+app.post('/api/payments/hitpay/verify', async (req: Request, res: Response) => {
+  const orderId = String(req.body?.orderId || '').trim().toUpperCase();
+  const reference = String(req.body?.reference || '').trim();
+
+  if (!orderId) {
+    return res.status(400).json({ error: 'Order ID is required to verify payment.' });
+  }
+
+  const db = readDB();
+  const order = db.orders.find((o) => String(o.id).toUpperCase() === orderId);
+  if (!order) {
+    return res.status(404).json({ error: `Order "${orderId}" was not found.` });
+  }
+  if (getNormalizedPaymentMethod(order) !== 'HitPay') {
+    return res.status(400).json({ error: 'This order is not a HitPay payment order.' });
+  }
+
+  // Already confirmed via webhook or previous verification
+  if (getNormalizedPaymentStatus(order) === 'Paid') {
+    const emailStatus = await dispatchOrderReceiptIfNeeded(order, db);
+    return res.json({
+      verified: true,
+      paymentStatus: 'Paid',
+      hitpayStatus: 'completed',
+      order: getPublicOrderSummary(order),
+      emailStatus
+    });
+  }
+
+  const requestId = order.hitpayRequestId || reference;
+  if (!requestId) {
+    return res.status(400).json({ error: 'Missing HitPay payment request reference for this order.' });
+  }
+
+  try {
+    const remote = await fetchHitPayPaymentRequest(requestId);
+    if (remote.referenceNumber && remote.referenceNumber.toUpperCase() !== order.id.toUpperCase()) {
+      return res.status(400).json({ error: 'Payment reference does not match this order.' });
+    }
+
+    if (remote.status === 'completed') {
+      order.hitpayRequestId = order.hitpayRequestId || remote.id;
+      order.paymentStatus = 'Paid';
+      order.paidAt = order.paidAt || new Date().toISOString();
+      writeDB(db);
+
+      const emailStatus = await dispatchOrderReceiptIfNeeded(order, db);
+      return res.json({
+        verified: true,
+        paymentStatus: 'Paid',
+        hitpayStatus: remote.status,
+        order: getPublicOrderSummary(order),
+        emailStatus
+      });
+    }
+
+    if (remote.status === 'failed') {
+      order.paymentStatus = 'Failed';
+      writeDB(db);
+    }
+
+    return res.json({
+      verified: false,
+      paymentStatus: getNormalizedPaymentStatus(order),
+      hitpayStatus: remote.status,
+      order: getPublicOrderSummary(order)
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to verify HitPay payment right now.';
+    return res.status(502).json({ error: msg });
+  }
+});
+
+// HitPay Asynchronous Webhook Receiver (Event Webhook Hitpay-Signature & Legacy HMAC)
+app.post('/api/payments/hitpay/webhook', async (req: RawBodyRequest, res: Response) => {
+  if (!HITPAY_SALT) {
+    return res.status(503).json({ error: 'HitPay webhook verification salt is not configured.' });
+  }
+
+  if (!verifyHitPayWebhookSignature(req)) {
+    return res.status(401).json({ error: 'Invalid HitPay webhook signature.' });
+  }
+
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const dataObj =
+    body.data && typeof body.data === 'object' ? (body.data as Record<string, unknown>) : body;
+
+  const refOrderId = String(
+    dataObj.reference_number || body.reference_number || ''
+  )
+    .trim()
+    .toUpperCase();
+  const requestId = String(
+    dataObj.payment_request_id || body.payment_request_id || dataObj.id || ''
+  ).trim();
+  const rawStatus = String(dataObj.status || body.status || '').trim().toLowerCase();
+
+  const db = readDB();
+  const order = db.orders.find(
+    (o) =>
+      (refOrderId && String(o.id).toUpperCase() === refOrderId) ||
+      (requestId && o.hitpayRequestId && String(o.hitpayRequestId) === requestId)
+  );
+
+  if (!order) {
+    return res.status(200).json({ received: true, matched: false });
+  }
+
+  if (rawStatus === 'completed' || rawStatus === 'succeeded') {
+    if (order.paymentStatus !== 'Paid') {
+      order.paymentMethod = 'HitPay';
+      order.paymentStatus = 'Paid';
+      order.hitpayRequestId = order.hitpayRequestId || requestId || null;
+      order.paidAt = order.paidAt || new Date().toISOString();
+      writeDB(db);
+    }
+    await dispatchOrderReceiptIfNeeded(order, db);
+  } else if (rawStatus === 'failed') {
+    if (order.paymentStatus !== 'Paid') {
+      order.paymentStatus = 'Failed';
+      writeDB(db);
+    }
+  }
+
+  return res.status(200).json({ received: true, matched: true, orderId: order.id });
 });
 
 // Get all orders (Staff & Admin)
@@ -856,8 +1597,8 @@ app.get('/api/orders', requireAuth(['staff', 'admin']), (_req: AuthenticatedRequ
   res.json(sorted);
 });
 
-// Update order status (Staff & Admin)
-app.patch('/api/orders/:id', requireAuth(['staff', 'admin']), (req: AuthenticatedRequest, res: Response) => {
+// Update order status (Staff & Admin) — auto-emails customer when status becomes Ready
+app.patch('/api/orders/:id', requireAuth(['staff', 'admin']), async (req: AuthenticatedRequest, res: Response) => {
   const status = req.body?.status as OrderStatus;
   if (!VALID_STATUSES.includes(status)) {
     return res.status(400).json({ error: 'Invalid order status.' });
@@ -869,11 +1610,21 @@ app.patch('/api/orders/:id', requireAuth(['staff', 'admin']), (req: Authenticate
     return res.status(404).json({ error: 'Order not found.' });
   }
 
+  const previousStatus = order.status;
   order.status = status;
   if (!writeDB(db)) {
     return res.status(500).json({ error: 'Failed to update order status.' });
   }
-  return res.json(order);
+
+  let emailNotification: EmailDispatchResult | null = null;
+  if (status === 'Ready' && previousStatus !== 'Ready' && order.customerEmail && !order.emailReadySent) {
+    emailNotification = await dispatchOrderReadyIfNeeded(order, db);
+  }
+
+  return res.json({
+    ...order,
+    emailNotification
+  });
 });
 
 // Delete order (Admin only)

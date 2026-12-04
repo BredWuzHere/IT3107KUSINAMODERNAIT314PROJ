@@ -904,13 +904,13 @@
         "timestamp": "2026-11-21T19:30:00+08:00"
       },
       {
-        "timestamp": "2026-11-22T03:54:12.703Z"
+        "timestamp": "2026-12-04T11:02:04.675Z"
       },
       {
-        "timestamp": "2026-11-22T03:56:54.265Z"
+        "timestamp": "2026-12-04T11:02:20.490Z"
       },
       {
-        "timestamp": "2026-11-22T03:59:07.171Z"
+        "timestamp": "2026-12-04T11:02:32.764Z"
       }
     ],
     "menuClicks": [
@@ -1303,6 +1303,12 @@
         "itemName": "Crispy Pork Kare-Kare",
         "category": "Mains",
         "timestamp": "2026-11-21T19:35:00+08:00"
+      },
+      {
+        "itemId": "m6",
+        "itemName": "Braised Beef Pares with Bone Marrow Glaze",
+        "category": "Soups & Bowls",
+        "timestamp": "2026-12-04T11:02:53.224Z"
       }
     ]
   }
